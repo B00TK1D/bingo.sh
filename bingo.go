@@ -238,7 +238,7 @@ func (m model) renderVote() string {
 
 	availableSquares := getAllSquares()
 	activeUsers := getActiveUsers()
-	votesNeeded := len(activeUsers)/2 + 1
+	votesNeeded := len(activeUsers)/2 + minVotes
 
 	if len(availableSquares) == 0 {
 		b.WriteString(itemStyle.Render("No squares available to vote on!"))
