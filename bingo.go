@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -12,7 +13,6 @@ import (
 	"os"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/charmbracelet/bubbles/viewport"
@@ -21,40 +21,27 @@ import (
 	"github.com/charmbracelet/ssh"
 	"github.com/charmbracelet/wish"
 	"github.com/charmbracelet/wish/bubbletea"
+	_ "github.com/mattn/go-sqlite3"
 )
 
 const (
-	dbFile       = "bingo_data.json"
+	dbFile       = "bingo.db"
 	bingoFile    = "bingo.txt"
 	host         = "0.0.0.0"
 	port         = 23234
 	cardSize     = 5
 	activeWindow = 1 * time.Hour
+	minVotes     = 2
 )
+
+var db *sql.DB
 
 // Data structures
 type User struct {
-	Username  string    `json:"username"`
-	PublicKey string    `json:"public_key"`
-	Card      []string  `json:"card"`
-	LastSeen  time.Time `json:"last_seen"`
-}
-
-type SquareVote struct {
-	Voters map[string]bool `json:"voters"`
-}
-
-type GameState struct {
-	Users            map[string]*User       `json:"users"`
-	CompletedSquares map[string]bool        `json:"completed_squares"`
-	Votes            map[string]*SquareVote `json:"votes"`
-	mu               sync.RWMutex
-}
-
-var gameState = &GameState{
-	Users:            make(map[string]*User),
-	CompletedSquares: make(map[string]bool),
-	Votes:            make(map[string]*SquareVote),
+	Username  string
+	PublicKey string
+	Card      []string
+	LastSeen  time.Time
 }
 
 var bingoSquares []string
@@ -62,7 +49,6 @@ var bingoSquares []string
 // Model for the TUI
 type model struct {
 	user     *User
-	state    *GameState
 	mode     string // "card", "vote", "leaderboard"
 	viewport viewport.Model
 	selected int
@@ -112,7 +98,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		case "down", "j":
 			if m.mode == "vote" {
-				availableSquares := getAllSquares(m.state)
+				availableSquares := getAllSquares()
 				if m.selected < len(availableSquares)-1 {
 					m.selected++
 					m.viewport.SetContent(m.renderView())
@@ -120,7 +106,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		case "enter", " ":
 			if m.mode == "vote" {
-				availableSquares := getAllSquares(m.state)
+				availableSquares := getAllSquares()
 				if m.selected < len(availableSquares) {
 					square := availableSquares[m.selected]
 					m.voteForSquare(square)
@@ -143,39 +129,44 @@ func (m model) View() string {
 }
 
 func (m *model) voteForSquare(square string) {
+	// Check if vote exists
+	var exists bool
+	err := db.QueryRow("SELECT EXISTS(SELECT 1 FROM votes WHERE square = ? AND username = ?)", square, m.user.Username).Scan(&exists)
+	if err != nil {
+		log.Printf("Error checking vote: %v", err)
+		return
+	}
 
-	func() {
-		m.state.mu.Lock()
-		defer m.state.mu.Unlock()
+	if exists {
+		// Remove vote
+		_, err = db.Exec("DELETE FROM votes WHERE square = ? AND username = ?", square, m.user.Username)
+	} else {
+		// Add vote
+		_, err = db.Exec("INSERT INTO votes (square, username) VALUES (?, ?)", square, m.user.Username)
+	}
 
-		if _, exists := m.state.Votes[square]; !exists {
-			m.state.Votes[square] = &SquareVote{Voters: make(map[string]bool)}
+	if err != nil {
+		log.Printf("Error toggling vote: %v", err)
+		return
+	}
+
+	// Check if square should be completed
+	activeUsers := getActiveUsers()
+	votesNeeded := len(activeUsers)/2 + minVotes
+
+	var voteCount int
+	err = db.QueryRow("SELECT COUNT(*) FROM votes WHERE square = ?", square).Scan(&voteCount)
+	if err != nil {
+		log.Printf("Error counting votes: %v", err)
+		return
+	}
+
+	if voteCount >= votesNeeded {
+		_, err = db.Exec("INSERT OR IGNORE INTO completed_squares (square) VALUES (?)", square)
+		if err != nil {
+			log.Printf("Error marking square as completed: %v", err)
 		}
-
-		_, votedYes := m.state.Votes[square].Voters[m.user.Username]
-		if votedYes {
-			delete(m.state.Votes[square].Voters, m.user.Username)
-		} else {
-			m.state.Votes[square].Voters[m.user.Username] = true
-		}
-	}()
-
-	activeUsers := getActiveUsers(m.state)
-
-	votesNeeded := len(activeUsers)/2 + 1
-
-	func() {
-		m.state.mu.Lock()
-		defer m.state.mu.Unlock()
-
-		if len(m.state.Votes[square].Voters) >= votesNeeded {
-			m.state.CompletedSquares[square] = true
-		}
-
-	}()
-
-	// Save outside the lock to prevent deadlock
-	saveGameState()
+	}
 }
 
 func (m model) renderView() string {
@@ -201,6 +192,8 @@ func (m model) renderCard() string {
 	b.WriteString(titleStyle.Render(fmt.Sprintf("🎲 %s's Bingo Card 🎲", m.user.Username)))
 	b.WriteString("\n\n")
 
+	completedSquares := getCompletedSquares()
+
 	var rows []string
 	for i := range cardSize {
 		var cells []string
@@ -212,7 +205,7 @@ func (m model) renderCard() string {
 				cell = freeStyle.Render("FREE")
 			} else {
 				square := m.user.Card[idx]
-				if m.state.CompletedSquares[square] {
+				if completedSquares[square] {
 					cell = completedStyle.Render("✓\n" + wrapText(square, 18))
 				} else {
 					cell = cellStyle.Render(wrapText(square, 18))
@@ -225,7 +218,7 @@ func (m model) renderCard() string {
 
 	b.WriteString(lipgloss.JoinVertical(lipgloss.Left, rows...))
 
-	bingos := checkBingos(m.user, m.state)
+	bingos := checkBingos(m.user)
 	if bingos > 0 {
 		bingoStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("226")).Padding(1, 0)
 		b.WriteString("\n" + bingoStyle.Render(fmt.Sprintf("🎉 BINGO! You have %d bingo(s)! 🎉", bingos)))
@@ -243,25 +236,26 @@ func (m model) renderVote() string {
 	b.WriteString(titleStyle.Render("📊 Vote for Completed Squares 📊"))
 	b.WriteString("\n\n")
 
-	availableSquares := getAllSquares(m.state)
-	activeUsers := getActiveUsers(m.state)
+	availableSquares := getAllSquares()
+	activeUsers := getActiveUsers()
 	votesNeeded := len(activeUsers)/2 + 1
 
 	if len(availableSquares) == 0 {
 		b.WriteString(itemStyle.Render("No squares available to vote on!"))
 	} else {
 		for i, square := range availableSquares {
-			votes := 0
-			if v, exists := m.state.Votes[square]; exists {
-				votes = len(v.Voters)
-			}
+			var voteCount int
+			db.QueryRow("SELECT COUNT(*) FROM votes WHERE square = ?", square).Scan(&voteCount)
+
+			var userVoted bool
+			db.QueryRow("SELECT EXISTS(SELECT 1 FROM votes WHERE square = ? AND username = ?)", square, m.user.Username).Scan(&userVoted)
 
 			voted := ""
-			if v, exists := m.state.Votes[square]; exists && v.Voters[m.user.Username] {
+			if userVoted {
 				voted = " ✓"
 			}
 
-			line := fmt.Sprintf("%s [%d/%d votes]%s", square, votes, votesNeeded, voted)
+			line := fmt.Sprintf("%s [%d/%d votes]%s", square, voteCount, votesNeeded, voted)
 
 			if i == m.selected {
 				b.WriteString(selectedStyle.Render("→ " + line))
@@ -291,12 +285,29 @@ func (m model) renderLeaderboard() string {
 	}
 
 	var entries []leaderEntry
-	m.state.mu.RLock()
-	for _, user := range m.state.Users {
-		bingos := checkBingos(user, m.state)
-		entries = append(entries, leaderEntry{user.Username, bingos, countCompletedSquares(user, m.state)})
+
+	rows, err := db.Query("SELECT username, public_key, card FROM users")
+
+	if err != nil {
+		log.Printf("Error querying users: %v", err)
+		return b.String()
 	}
-	m.state.mu.RUnlock()
+	defer rows.Close()
+
+	for rows.Next() {
+		var username, publicKey, cardJSON string
+		if err := rows.Scan(&username, &publicKey, &cardJSON); err != nil {
+			continue
+		}
+
+		var card []string
+		json.Unmarshal([]byte(cardJSON), &card)
+
+		user := &User{Username: username, PublicKey: publicKey, Card: card}
+		bingos := checkBingos(user)
+		squares := countCompletedSquares(user)
+		entries = append(entries, leaderEntry{username, bingos, squares})
+	}
 
 	sort.Slice(entries, func(i, j int) bool {
 		if entries[i].bingos != entries[j].bingos {
@@ -357,43 +368,76 @@ func wrapText(text string, width int) string {
 	return strings.Join(lines, "\n")
 }
 
-func getAllSquares(state *GameState) []string {
-	state.mu.RLock()
-	defer state.mu.RUnlock()
+func getAllSquares() []string {
 
 	var available []string
-	seen := make(map[string]bool)
+	completedSquares := getCompletedSquares()
 
 	for _, square := range bingoSquares {
-		if square != "" && !state.CompletedSquares[square] && !seen[square] {
+		if square != "" && !completedSquares[square] {
 			available = append(available, square)
-			seen[square] = true
 		}
 	}
 
 	return available
 }
 
-func getActiveUsers(state *GameState) []*User {
-	state.mu.RLock()
-	defer state.mu.RUnlock()
+func getCompletedSquares() map[string]bool {
+	completed := make(map[string]bool)
+
+	rows, err := db.Query("SELECT square FROM completed_squares")
+	if err != nil {
+		log.Printf("Error querying completed squares: %v", err)
+		return completed
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var square string
+		if err := rows.Scan(&square); err == nil {
+			completed[square] = true
+		}
+	}
+
+	return completed
+}
+
+func getActiveUsers() []*User {
 
 	cutoff := time.Now().Add(-activeWindow)
 	var active []*User
 
-	for _, user := range state.Users {
-		if user.LastSeen.After(cutoff) {
-			active = append(active, user)
+	rows, err := db.Query("SELECT username, public_key, card, last_seen FROM users WHERE last_seen > ?", cutoff)
+	if err != nil {
+		log.Printf("Error querying active users: %v", err)
+		return active
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var username, publicKey, cardJSON string
+		var lastSeen time.Time
+		if err := rows.Scan(&username, &publicKey, &cardJSON, &lastSeen); err != nil {
+			continue
 		}
+
+		var card []string
+		json.Unmarshal([]byte(cardJSON), &card)
+
+		user := &User{
+			Username:  username,
+			PublicKey: publicKey,
+			Card:      card,
+			LastSeen:  lastSeen,
+		}
+		active = append(active, user)
 	}
 
 	return active
 }
 
-func checkBingos(user *User, state *GameState) int {
-	state.mu.RLock()
-	defer state.mu.RUnlock()
-
+func checkBingos(user *User) int {
+	completedSquares := getCompletedSquares()
 	count := 0
 
 	// Check rows
@@ -404,7 +448,7 @@ func checkBingos(user *User, state *GameState) int {
 			if idx == 12 {
 				continue
 			}
-			if !state.CompletedSquares[user.Card[idx]] {
+			if !completedSquares[user.Card[idx]] {
 				bingo = false
 				break
 			}
@@ -422,7 +466,7 @@ func checkBingos(user *User, state *GameState) int {
 			if idx == 12 {
 				continue
 			}
-			if !state.CompletedSquares[user.Card[idx]] {
+			if !completedSquares[user.Card[idx]] {
 				bingo = false
 				break
 			}
@@ -439,7 +483,7 @@ func checkBingos(user *User, state *GameState) int {
 		if idx == 12 {
 			continue
 		}
-		if !state.CompletedSquares[user.Card[idx]] {
+		if !completedSquares[user.Card[idx]] {
 			bingo = false
 			break
 		}
@@ -454,7 +498,7 @@ func checkBingos(user *User, state *GameState) int {
 		if idx == 12 {
 			continue
 		}
-		if !state.CompletedSquares[user.Card[idx]] {
+		if !completedSquares[user.Card[idx]] {
 			bingo = false
 			break
 		}
@@ -466,10 +510,11 @@ func checkBingos(user *User, state *GameState) int {
 	return count
 }
 
-func countCompletedSquares(user *User, state *GameState) int {
+func countCompletedSquares(user *User) int {
+	completedSquares := getCompletedSquares()
 	count := 0
 	for _, square := range user.Card {
-		if square != "" && state.CompletedSquares[square] {
+		if square != "" && completedSquares[square] {
 			count++
 		}
 	}
@@ -521,28 +566,40 @@ func loadBingoSquares() error {
 	return scanner.Err()
 }
 
-func loadGameState() error {
-	data, err := os.ReadFile(dbFile)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return err
-	}
-
-	return json.Unmarshal(data, gameState)
-}
-
-func saveGameState() error {
-	gameState.mu.RLock()
-	data, err := json.MarshalIndent(gameState, "", "  ")
-	gameState.mu.RUnlock()
-
+func initDatabase() error {
+	var err error
+	db, err = sql.Open("sqlite3", dbFile)
 	if err != nil {
 		return err
 	}
 
-	return os.WriteFile(dbFile, data, 0644)
+	// Create tables
+	schema := `
+	CREATE TABLE IF NOT EXISTS users (
+		username TEXT PRIMARY KEY,
+		public_key TEXT UNIQUE NOT NULL,
+		card TEXT NOT NULL,
+		last_seen DATETIME NOT NULL
+	);
+
+	CREATE TABLE IF NOT EXISTS completed_squares (
+		square TEXT PRIMARY KEY
+	);
+
+	CREATE TABLE IF NOT EXISTS votes (
+		square TEXT NOT NULL,
+		username TEXT NOT NULL,
+		PRIMARY KEY (square, username),
+		FOREIGN KEY (username) REFERENCES users(username)
+	);
+
+	CREATE INDEX IF NOT EXISTS idx_users_public_key ON users(public_key);
+	CREATE INDEX IF NOT EXISTS idx_users_last_seen ON users(last_seen);
+	CREATE INDEX IF NOT EXISTS idx_votes_square ON votes(square);
+	`
+
+	_, err = db.Exec(schema)
+	return err
 }
 
 func publicKeyToString(key ssh.PublicKey) string {
@@ -558,26 +615,40 @@ func getOrCreateUser(s ssh.Session) (*User, bool, error) {
 
 	keyStr := publicKeyToString(pubKey)
 
-	gameState.mu.Lock()
-
 	// Check if user exists by public key
-	for _, user := range gameState.Users {
-		if user.PublicKey == keyStr {
-			user.LastSeen = time.Now()
-			gameState.mu.Unlock()
-			saveGameState()
-			return user, false, nil
+	var username, cardJSON string
+	var lastSeen time.Time
+	err := db.QueryRow("SELECT username, card, last_seen FROM users WHERE public_key = ?", keyStr).Scan(&username, &cardJSON, &lastSeen)
+
+	if err == nil {
+		// User exists, update last_seen
+		_, err = db.Exec("UPDATE users SET last_seen = ? WHERE public_key = ?", time.Now(), keyStr)
+		if err != nil {
+			return nil, false, err
 		}
+
+		var card []string
+		json.Unmarshal([]byte(cardJSON), &card)
+
+		user := &User{
+			Username:  username,
+			PublicKey: keyStr,
+			Card:      card,
+			LastSeen:  time.Now(),
+		}
+		return user, false, nil
+	}
+
+	if err != sql.ErrNoRows {
+		return nil, false, err
 	}
 
 	// New user - ask for username
-	gameState.mu.Unlock()
-
 	fmt.Fprintf(s, "Welcome to SSH Bingo! 🎲\n\n")
 	fmt.Fprintf(s, "Enter a username: ")
 
 	// Read username with echo enabled
-	var username string
+	var newUsername string
 	buffer := make([]byte, 1)
 	for {
 		n, err := s.Read(buffer)
@@ -599,8 +670,8 @@ func getOrCreateUser(s ssh.Session) (*User, bool, error) {
 
 			// Handle backspace
 			if char == 127 || char == 8 {
-				if len(username) > 0 {
-					username = username[:len(username)-1]
+				if len(newUsername) > 0 {
+					newUsername = newUsername[:len(newUsername)-1]
 					fmt.Fprintf(s, "\b \b") // Backspace, space, backspace
 				}
 				continue
@@ -608,38 +679,42 @@ func getOrCreateUser(s ssh.Session) (*User, bool, error) {
 
 			// Regular character
 			if char >= 32 && char <= 126 {
-				username += string(char)
+				newUsername += string(char)
 				fmt.Fprintf(s, string(char)) // Echo the character
 			}
 		}
 	}
 
-	username = strings.TrimSpace(username)
-	if username == "" {
+	newUsername = strings.TrimSpace(newUsername)
+	if newUsername == "" {
 		return nil, false, fmt.Errorf("username cannot be empty")
 	}
 
-	gameState.mu.Lock()
-
 	// Check if username is taken
-	for _, user := range gameState.Users {
-		if user.Username == username {
-			gameState.mu.Unlock()
-			return nil, false, fmt.Errorf("username already taken")
-		}
+	var exists bool
+	err = db.QueryRow("SELECT EXISTS(SELECT 1 FROM users WHERE username = ?)", newUsername).Scan(&exists)
+	if err != nil {
+		return nil, false, err
+	}
+	if exists {
+		return nil, false, fmt.Errorf("username already taken")
+	}
+
+	card := generateCard(bingoSquares)
+	cardBytes, _ := json.Marshal(card)
+
+	_, err = db.Exec("INSERT INTO users (username, public_key, card, last_seen) VALUES (?, ?, ?, ?)",
+		newUsername, keyStr, string(cardBytes), time.Now())
+	if err != nil {
+		return nil, false, err
 	}
 
 	user := &User{
-		Username:  username,
+		Username:  newUsername,
 		PublicKey: keyStr,
-		Card:      generateCard(bingoSquares),
+		Card:      card,
 		LastSeen:  time.Now(),
 	}
-
-	gameState.Users[keyStr] = user
-	gameState.mu.Unlock()
-
-	saveGameState()
 
 	return user, true, nil
 }
@@ -665,9 +740,8 @@ func teaHandler(s ssh.Session) (tea.Model, []tea.ProgramOption) {
 	}
 
 	m := model{
-		user:  user,
-		state: gameState,
-		mode:  "card",
+		user: user,
+		mode: "card",
 	}
 
 	return m, []tea.ProgramOption{
@@ -679,14 +753,15 @@ func teaHandler(s ssh.Session) (tea.Model, []tea.ProgramOption) {
 }
 
 func main() {
+	// Initialize database
+	if err := initDatabase(); err != nil {
+		log.Fatalf("Failed to initialize database: %v", err)
+	}
+	defer db.Close()
+
 	// Load bingo squares
 	if err := loadBingoSquares(); err != nil {
 		log.Fatalf("Failed to load bingo squares: %v", err)
-	}
-
-	// Load game state
-	if err := loadGameState(); err != nil {
-		log.Printf("Failed to load game state: %v", err)
 	}
 
 	s, err := wish.NewServer(
