@@ -1,0 +1,30 @@
+Meeting runs over time
+Someone says "Can you see my screen?"
+Background noise interrupts speaker
+"Sorry, I was on mute"
+Pet appears on camera
+Child walks into frame
+Someone joins late
+Audio feedback/echo
+"Can everyone hear me?"
+Awkward silence after question
+Someone eating on camera
+"Let's take this offline"
+Technical difficulties
+Someone's camera freezes
+Background is messy room
+Virtual background glitches
+"Sorry, you go ahead"
+Multiple people talk at once
+Someone forgets to stop screen sharing
+Coffee/tea cup visible
+"I have a hard stop at..."
+Someone types loudly
+"Can you repeat that?"
+Doorbell rings during meeting
+Phone rings in background
+"I'll have to check and get back to you"
+"Let's circle back on this"
+Someone clearly multitasking
+Video freezes but audio continues
+"Next slide please"
